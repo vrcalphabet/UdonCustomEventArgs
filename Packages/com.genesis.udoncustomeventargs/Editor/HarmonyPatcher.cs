@@ -50,7 +50,14 @@ namespace UdonCustomEventArgs.Editor
 
             Harmony = new Harmony("com.genesis.udoncustomeventargs");
 
-            var assemblyTypes = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.FullName.StartsWith("UdonSharp.Editor")).GetTypes();
+            var udonSharpEditorAssembly = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.FullName.StartsWith("UdonSharp.Editor"));
+            if(udonSharpEditorAssembly == null)
+            {
+                Debug.LogError("[UdonCustomEventArgs] UdonSharp.Editor assembly was not found. Patches were not applied.");
+                return;
+            }
+
+            var assemblyTypes = udonSharpEditorAssembly.GetTypes();
 
             // UdonSharp.Compiler.Symbols.MethodSymbol
             var methodSymbolType = assemblyTypes.FirstOrDefault(t => t.FullName == "UdonSharp.Compiler.Symbols.MethodSymbol");
@@ -59,46 +66,86 @@ namespace UdonCustomEventArgs.Editor
                 // public virtual void Emit(EmitContext context)
                 var Emit = methodSymbolType.GetMethod("Emit", BindingFlags.Public | BindingFlags.Instance);
                 var EmitPrefixPatch = typeof(MethodSymbol).GetMethod(nameof(MethodSymbol.Emit), BindingFlags.NonPublic | BindingFlags.Static);
-                Harmony.Patch(Emit, new HarmonyMethod(EmitPrefixPatch));
+                TryPatch(Emit, new HarmonyMethod(EmitPrefixPatch), null);
+            }
+
+            // UdonSharp.Compiler.UdonSharpCompilerV1
+            // Patched before CompilationContext so that the root program lookup is always captured before syntax trees are modified.
+            var udonsharpcompilerV1ContextType = assemblyTypes.FirstOrDefault(t => t.FullName == "UdonSharp.Compiler.UdonSharpCompilerV1");
+            if(udonsharpcompilerV1ContextType != null)
+            {
+                // Legacy: private static void Compile(CompilationContext compilationContext, IReadOnlyDictionary<string, ProgramAssetInfo> rootProgramLookup, IEnumerable<string> allSourcePaths, string[] scriptingDefines)
+                // Latest: private static void Compile(CompilationContext compilationContext, IReadOnlyDictionary<string, ProgramAssetInfo> rootProgramLookup, IEnumerable<CompilationContext.ScriptAssembly> allScriptAssemblies)
+                var CompilePrefixPatch = typeof(UdonSharpCompilerV1).GetMethod(nameof(UdonSharpCompilerV1.Compile), BindingFlags.NonPublic | BindingFlags.Static);
+                var compileMethods = udonsharpcompilerV1ContextType
+                    .GetMethods(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)
+                    .Where(m => m.Name == "Compile" && m.GetParameters().Any(p => p.Name == "rootProgramLookup"))
+                    .ToArray();
+
+                if(compileMethods.Length == 0) Debug.LogError("[UdonCustomEventArgs] UdonSharpCompilerV1.Compile was not found. Custom event args will not be injected.");
+                foreach(var Compile in compileMethods) TryPatch(Compile, new HarmonyMethod(CompilePrefixPatch), null);
             }
 
             // UdonSharp.Compiler.CompilationContext
             var compilationContextType = assemblyTypes.FirstOrDefault(t => t.FullName == "UdonSharp.Compiler.CompilationContext");
             if(compilationContextType != null)
             {
-                // public ModuleBinding[] LoadSyntaxTreesAndCreateModules(IEnumerable<string> sourcePaths, string[] scriptingDefines)
-                var LoadSyntaxTreesAndCreateModules = compilationContextType.GetMethod("LoadSyntaxTreesAndCreateModules", BindingFlags.Public | BindingFlags.Instance);
+                // Legacy: public ModuleBinding[] LoadSyntaxTreesAndCreateModules(IEnumerable<string> sourcePaths, string[] scriptingDefines)
+                // Latest: public ModuleBinding[] LoadSyntaxTreesAndCreateModules(IEnumerable<ScriptAssembly> scriptAssemblies)
                 var LoadSyntaxTreesAndCreateModulesPostfixPatch = typeof(CompilationContext).GetMethod(nameof(CompilationContext.LoadSyntaxTreesAndCreateModules), BindingFlags.NonPublic | BindingFlags.Static);
-                Harmony.Patch(LoadSyntaxTreesAndCreateModules, null, new HarmonyMethod(LoadSyntaxTreesAndCreateModulesPostfixPatch));
-            }
+                var loadMethods = compilationContextType
+                    .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    .Where(m => m.Name == "LoadSyntaxTreesAndCreateModules")
+                    .ToArray();
 
-            // UdonSharp.Compiler.UdonSharpCompilerV1
-            var udonsharpcompilerV1ContextType = assemblyTypes.FirstOrDefault(t => t.FullName == "UdonSharp.Compiler.UdonSharpCompilerV1");
-            if(udonsharpcompilerV1ContextType != null)
-            {
-                // private static void Compile(CompilationContext compilationContext, IReadOnlyDictionary<string, ProgramAssetInfo> rootProgramLookup, IEnumerable<string> allSourcePaths, string[] scriptingDefines)
-                var Compile = udonsharpcompilerV1ContextType.GetMethod("Compile", BindingFlags.NonPublic | BindingFlags.Static);
-                var CompilePrefixPatch = typeof(UdonSharpCompilerV1).GetMethod(nameof(UdonSharpCompilerV1.Compile), BindingFlags.NonPublic | BindingFlags.Static);
-                Harmony.Patch(Compile, new HarmonyMethod(CompilePrefixPatch));
+                if(loadMethods.Length == 0) Debug.LogError("[UdonCustomEventArgs] CompilationContext.LoadSyntaxTreesAndCreateModules was not found. Custom event args will not be injected.");
+                foreach(var LoadSyntaxTreesAndCreateModules in loadMethods) TryPatch(LoadSyntaxTreesAndCreateModules, null, new HarmonyMethod(LoadSyntaxTreesAndCreateModulesPostfixPatch));
             }
         }
 
-        internal class ProgramAssetInfo
+        private static void TryPatch(MethodBase original, HarmonyMethod prefix, HarmonyMethod postfix)
         {
-            public UdonSharpProgramAsset programAsset;
-            public Type scriptClass;
+            if(original == null) return;
+
+            try
+            {
+                Harmony.Patch(original, prefix, postfix);
+            }
+            catch(Exception e)
+            {
+                Debug.LogError($"[UdonCustomEventArgs] Failed to patch {original.DeclaringType?.FullName}.{original.Name}: {e}");
+            }
         }
+
+        internal static string NormalizePath(string path) => path?.Replace('\\', '/');
 
         // namespace UdonSharp.Compiler
         // internal class UdonSharpCompilerV1
         internal static class UdonSharpCompilerV1
         {
-            internal static Dictionary<string, ProgramAssetInfo> RootProgramAssets;
+            // File paths of root program assets (keys of rootProgramLookup)
+            internal static HashSet<string> RootProgramAssets;
 
-            // private static void Compile(CompilationContext compilationContext, IReadOnlyDictionary<string, ProgramAssetInfo> rootProgramLookup, IEnumerable<string> allSourcePaths, string[] scriptingDefines)
-            internal static void Compile(object compilationContext, IReadOnlyDictionary<string, ProgramAssetInfo> rootProgramLookup, IEnumerable<string> allSourcePaths, string[] scriptingDefines)
+            // rootProgramLookup is IReadOnlyDictionary<string, UdonSharp.Compiler.UdonSharpCompilerV1.ProgramAssetInfo>.
+            // It is received as object and only the arguments needed are declared, so that the patch keeps working
+            // even when the other parameters of Compile change between UdonSharp versions.
+            internal static void Compile(object rootProgramLookup)
             {
-                RootProgramAssets = new Dictionary<string, ProgramAssetInfo>(rootProgramLookup);
+                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                if(rootProgramLookup is System.Collections.IEnumerable entries)
+                {
+                    foreach(var entry in entries)
+                    {
+                        if(entry == null) continue;
+
+                        // KeyValuePair<string, ProgramAssetInfo>.Key
+                        var key = entry.GetType().GetProperty("Key", BindingFlags.Public | BindingFlags.Instance)?.GetValue(entry) as string;
+                        if(key != null) keys.Add(NormalizePath(key));
+                    }
+                }
+
+                RootProgramAssets = keys;
             }
         }
 
@@ -114,14 +161,24 @@ namespace UdonCustomEventArgs.Editor
                 // Skip injection when there are scripts to be upgraded
                 if(!programAssets.All(p => p.ScriptVersion >= UdonSharpProgramVersion.CurrentVersion)) return;
 
-                Parallel.ForEach(__result as IEnumerable<object>, moduleBinding =>
+                // Called outside of UdonSharpCompilerV1.Compile (e.g. UdonSharpUpgrader), nothing to inject
+                var rootProgramAssets = UdonSharpCompilerV1.RootProgramAssets;
+                if(rootProgramAssets == null || rootProgramAssets.Count == 0) return;
+
+                if(!(__result is IEnumerable<object> moduleBindings)) return;
+
+                Parallel.ForEach(moduleBindings, moduleBinding =>
                 {
-                    var filePath = moduleBinding.GetType().GetField("filePath", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).GetValue(moduleBinding) as string;
-                    if(UdonSharpCompilerV1.RootProgramAssets.ContainsKey(filePath))
-                    {
-                        var tree = moduleBinding.GetType().GetField("tree", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                        tree.SetValue(moduleBinding, InjectDispatcherMembers(filePath, tree.GetValue(moduleBinding) as SyntaxTree));
-                    }
+                    if(moduleBinding == null) return;
+
+                    var moduleBindingType = moduleBinding.GetType();
+                    var filePath = moduleBindingType.GetField("filePath", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(moduleBinding) as string;
+                    if(filePath == null || !rootProgramAssets.Contains(NormalizePath(filePath))) return;
+
+                    var tree = moduleBindingType.GetField("tree", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    if(!(tree?.GetValue(moduleBinding) is SyntaxTree sourceTree)) return;
+
+                    tree.SetValue(moduleBinding, InjectDispatcherMembers(filePath, sourceTree));
                 });
             }
 
